@@ -1,0 +1,10 @@
+streamlit
+python-dotenv
+numpy
+pypdf
+faiss-cpu
+sentence-transformers
+langchain-core
+langchain-groq
+groq
+requests
