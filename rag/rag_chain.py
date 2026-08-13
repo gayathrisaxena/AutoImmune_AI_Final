@@ -10,8 +10,6 @@ from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 
 from rag.embeddings import create_embeddings
-from rag.vector_store import FAISSVectorStore
-
 
 load_dotenv()
 
@@ -42,17 +40,13 @@ KNOWLEDGE_METADATA_PATH = (
 # ============================================================
 
 def create_llm():
-    """
-    Create the Groq LLM used for
-    evidence-grounded response generation.
-    """
 
     api_key = os.getenv("GROQ_API_KEY")
 
     if not api_key:
         raise ValueError(
             "GROQ_API_KEY was not found. "
-            "Please add it to your .env file."
+            "Please add GROQ_API_KEY to your .env file."
         )
 
     return ChatGroq(
@@ -63,15 +57,11 @@ def create_llm():
 
 
 # ============================================================
-# AUTOIMMUNE KNOWLEDGE BASE
+# LOAD AUTOIMMUNE KNOWLEDGE BASE
 # ============================================================
 
 @lru_cache(maxsize=1)
 def load_autoimmune_knowledge_base():
-    """
-    Load the pre-built FAISS index and metadata
-    containing trusted autoimmune medical sources.
-    """
 
     if not KNOWLEDGE_INDEX_PATH.exists():
         raise FileNotFoundError(
@@ -100,17 +90,13 @@ def load_autoimmune_knowledge_base():
 
 
 # ============================================================
-# KNOWLEDGE BASE RETRIEVAL
+# AUTOIMMUNE KNOWLEDGE RETRIEVAL
 # ============================================================
 
 def retrieve_autoimmune_evidence(
     question,
     top_k=4,
 ):
-    """
-    Retrieve relevant evidence from the
-    Autoimmune Knowledge Base.
-    """
 
     index, metadata = load_autoimmune_knowledge_base()
 
@@ -123,7 +109,6 @@ def retrieve_autoimmune_evidence(
         dtype="float32",
     )
 
-    # Same normalization used during knowledge-base ingestion
     faiss.normalize_L2(
         query_vector
     )
@@ -145,9 +130,7 @@ def retrieve_autoimmune_evidence(
 
         chunk = metadata[idx].copy()
 
-        chunk["similarity_score"] = float(
-            score
-        )
+        chunk["similarity_score"] = float(score)
 
         chunk["source_type"] = (
             "Autoimmune Knowledge Base"
@@ -167,18 +150,16 @@ def retrieve_report_evidence(
     vector_store,
     top_k=4,
 ):
-    """
-    Retrieve relevant chunks from the
-    currently uploaded medical report.
-    """
 
     if vector_store is None:
         return []
 
+    # Convert user's question into an embedding
     query_embedding = create_embeddings(
         [question]
     )
 
+    # Search uploaded-report FAISS store
     results = vector_store.search(
         query_embedding[0],
         top_k=top_k,
@@ -201,14 +182,6 @@ def retrieve_evidence(
     vector_store,
     top_k=4,
 ):
-    """
-    Retrieve evidence from BOTH:
-
-    1. Uploaded medical report
-    2. Trusted Autoimmune Knowledge Base
-
-    This creates the actual multi-source RAG pipeline.
-    """
 
     report_results = retrieve_report_evidence(
         question,
@@ -222,11 +195,10 @@ def retrieve_evidence(
     )
 
     combined_results = (
-        report_results
-        + knowledge_results
+        report_results +
+        knowledge_results
     )
 
-    # Highest similarity first
     combined_results.sort(
         key=lambda x: x.get(
             "similarity_score",
@@ -243,10 +215,6 @@ def retrieve_evidence(
 # ============================================================
 
 def build_context(retrieved_chunks):
-    """
-    Convert retrieved chunks into a structured
-    context block for the LLM.
-    """
 
     context_parts = []
 
@@ -280,6 +248,11 @@ def build_context(retrieved_chunks):
             0,
         )
 
+        text = chunk.get(
+            "text",
+            "",
+        )
+
         context_parts.append(
             f"""
 SOURCE {i}
@@ -291,7 +264,7 @@ Page: {page}
 Similarity: {similarity:.3f}
 
 Evidence:
-{chunk.get("text", "")}
+{text}
 """
         )
 
@@ -308,10 +281,6 @@ def generate_grounded_response(
     question,
     retrieved_chunks,
 ):
-    """
-    Generate an evidence-grounded answer
-    using ONLY retrieved evidence.
-    """
 
     if not retrieved_chunks:
 
@@ -334,19 +303,14 @@ medical information assistant.
 Your purpose is to help users understand
 autoimmune-related medical information.
 
-You are NOT a doctor and must NOT diagnose
-conditions, prescribe treatment, or recommend
-changing medication.
-
-IMPORTANT EVIDENCE RULE:
+You are NOT a doctor.
 
 Use ONLY the retrieved evidence provided below.
 
 Do not invent facts.
 
 If the retrieved evidence does not sufficiently
-answer the question, clearly say that the available
-evidence is insufficient.
+answer the question, clearly say so.
 
 Distinguish between:
 
@@ -355,10 +319,10 @@ Distinguish between:
 
 Explain medical terminology in simple language.
 
-When using evidence, mention the document name
-and page number whenever available.
+Mention the document name and page number
+whenever available.
 
-User question:
+USER QUESTION:
 
 {question}
 
@@ -366,32 +330,35 @@ RETRIEVED EVIDENCE:
 
 {context}
 
-Provide the response using this structure:
+Return the answer using this structure:
 
-1. What the evidence says
-Explain the relevant information found in the
-retrieved sources.
+### 1. What the evidence says
 
-2. Simple explanation
+Explain the relevant information found
+in the retrieved sources.
+
+### 2. Simple explanation
+
 Explain it in easy-to-understand language.
 
-3. Important considerations
-Mention relevant considerations supported by
-the retrieved evidence.
+### 3. Important considerations
 
-4. Evidence sources
+Mention relevant considerations supported
+by the retrieved evidence.
+
+### 4. Evidence sources
+
 List the source documents and page numbers
 used for the answer.
 
-Safety rules:
+SAFETY RULES:
 
 - Do not diagnose.
 - Do not prescribe.
-- Do not tell the user to start, stop, or change
-  medication.
+- Do not tell the user to start, stop,
+  or change medication.
 - Do not invent laboratory interpretations.
-- Do not claim certainty when the evidence
-  is insufficient.
+- Do not claim certainty when evidence is insufficient.
 - Encourage discussion with a qualified healthcare
   professional when appropriate.
 """
@@ -412,21 +379,12 @@ def run_rag(
     vector_store,
     top_k=4,
 ):
-    """
-    Complete AutoImmune AI RAG pipeline:
 
-    User Question
-          ↓
-    Uploaded Report Retrieval
-          +
-    Autoimmune Knowledge Retrieval
-          ↓
-    Combined Evidence
-          ↓
-    Groq LLM
-          ↓
-    Grounded Answer + Sources
-    """
+    if not question or not question.strip():
+        return {
+            "answer": "Please enter a question.",
+            "sources": [],
+        }
 
     retrieved_chunks = retrieve_evidence(
         question,

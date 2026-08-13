@@ -1,8 +1,12 @@
 import streamlit as st
 from pathlib import Path
+import io
+
+import faiss
+import numpy as np
+from pypdf import PdfReader
 
 from rag.embeddings import create_embeddings
-from rag.vector_store import FAISSVectorStore
 from rag.rag_chain import run_rag
 
 
@@ -36,6 +40,96 @@ if "report_result" not in st.session_state:
 
 if "history" not in st.session_state:
     st.session_state.history = []
+
+
+# ============================================================
+# UPLOADED REPORT VECTOR STORE
+# ============================================================
+
+class UploadedReportVectorStore:
+    """Temporary FAISS vector store built from the uploaded PDF."""
+
+    def __init__(self, uploaded_file):
+        self.documents = []
+
+        pdf_bytes = uploaded_file.getvalue()
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+
+        chunk_size = 1200
+        overlap = 200
+
+        for page_number, page in enumerate(reader.pages, start=1):
+            text = (page.extract_text() or "").strip()
+
+            if not text:
+                continue
+
+            start = 0
+            while start < len(text):
+                end = start + chunk_size
+                chunk = text[start:end].strip()
+
+                if chunk:
+                    self.documents.append({
+                        "text": chunk,
+                        "source": uploaded_file.name,
+                        "page_number": page_number,
+                        "chunk_id": len(self.documents),
+                    })
+
+                if end >= len(text):
+                    break
+
+                start = max(end - overlap, start + 1)
+
+        if not self.documents:
+            raise ValueError(
+                "No readable text was found in the uploaded PDF."
+            )
+
+        texts = [item["text"] for item in self.documents]
+        embeddings = create_embeddings(texts)
+
+        self.embeddings = np.asarray(embeddings, dtype="float32")
+
+        if self.embeddings.ndim == 1:
+            self.embeddings = self.embeddings.reshape(1, -1)
+
+        faiss.normalize_L2(self.embeddings)
+
+        self.index = faiss.IndexFlatIP(
+            self.embeddings.shape[1]
+        )
+        self.index.add(self.embeddings)
+
+    def search(self, query_embedding, top_k=4):
+        query_vector = np.asarray(
+            query_embedding,
+            dtype="float32"
+        )
+
+        if query_vector.ndim == 1:
+            query_vector = query_vector.reshape(1, -1)
+
+        faiss.normalize_L2(query_vector)
+
+        k = min(top_k, len(self.documents))
+        scores, indices = self.index.search(
+            query_vector,
+            k
+        )
+
+        results = []
+
+        for score, index in zip(scores[0], indices[0]):
+            if index < 0:
+                continue
+
+            item = self.documents[index].copy()
+            item["similarity_score"] = float(score)
+            results.append(item)
+
+        return results
 
 
 # ============================================================
@@ -681,22 +775,71 @@ def report_analyzer():
     )
 
     if uploaded_file is None:
-
-        st.info(
-            "Upload a PDF to begin."
-        )
-
+        st.info("Upload a PDF to begin.")
         return
 
-    st.success(
-        f"Uploaded: {uploaded_file.name}"
+    st.success(f"Uploaded: {uploaded_file.name}")
+
+    # --------------------------------------------------------
+    # Build a temporary FAISS store for this report
+    # --------------------------------------------------------
+
+    file_signature = (
+        uploaded_file.name,
+        len(uploaded_file.getvalue()),
     )
+
+    if (
+        st.session_state.get("report_file_signature")
+        != file_signature
+    ):
+        try:
+            with st.spinner(
+                "Processing PDF, creating chunks and embeddings..."
+            ):
+                st.session_state.report_vector_store = (
+                    UploadedReportVectorStore(uploaded_file)
+                )
+                st.session_state.report_file_signature = file_signature
+                st.session_state.report_result = None
+
+            st.success(
+                "Report processed successfully. FAISS retrieval is ready."
+            )
+
+        except Exception as e:
+            st.error("Could not process the uploaded PDF.")
+            st.exception(e)
+            return
+
+    vector_store = st.session_state.report_vector_store
 
     st.divider()
 
-    st.subheader(
-        "Ask a question about your report"
-    )
+    # --------------------------------------------------------
+    # Report information
+    # --------------------------------------------------------
+
+    st.subheader("📄 Report Information")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.metric("Document", uploaded_file.name)
+
+    with col2:
+        st.metric(
+            "Indexed Chunks",
+            len(vector_store.documents),
+        )
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # Ask question
+    # --------------------------------------------------------
+
+    st.subheader("❓ Ask a question about your report")
 
     question = st.text_input(
         "Question",
@@ -712,66 +855,58 @@ def report_analyzer():
     ):
 
         if not question.strip():
-
-            st.warning(
-                "Please enter a question."
-            )
-
+            st.warning("Please enter a question.")
             return
 
         try:
-
             with st.spinner(
-                "Processing report and generating answer..."
+                "Retrieving evidence and generating answer..."
             ):
-
-                # Use your existing RAG pipeline.
+                # IMPORTANT: pass the vector store, not UploadedFile.
+                # Keep the existing run_rag signature unchanged.
                 result = run_rag(
                     question,
-                    uploaded_file,
+                    vector_store,
                 )
 
-            st.subheader(
-                "🧠 AI Answer"
-            )
+            st.session_state.report_result = result
+
+            # ----------------------------------------------------
+            # Answer
+            # ----------------------------------------------------
+
+            st.subheader("🧠 AI Answer")
 
             if isinstance(result, dict):
-
                 answer = result.get(
                     "answer",
-                    result.get(
-                        "response",
-                        str(result),
-                    ),
+                    result.get("response", str(result)),
                 )
 
-                st.write(answer)
-
-                sources = result.get(
-                    "sources",
-                    [],
+                st.markdown(
+                    f"""
+                    <div class="answer-card">
+                    {answer}
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
                 )
+
+                # ------------------------------------------------
+                # Retrieved evidence
+                # ------------------------------------------------
+
+                sources = result.get("sources", [])
 
                 if sources:
-
-                    st.subheader(
-                        "📚 Retrieved Evidence"
-                    )
+                    st.subheader("📚 Retrieved Evidence")
 
                     for i, source in enumerate(
                         sources,
                         start=1,
                     ):
-
-                        with st.expander(
-                            f"Evidence {i}"
-                        ):
-
-                            if isinstance(
-                                source,
-                                dict,
-                            ):
-
+                        with st.expander(f"Evidence {i}"):
+                            if isinstance(source, dict):
                                 st.write(
                                     source.get(
                                         "text",
@@ -782,22 +917,49 @@ def report_analyzer():
                                     )
                                 )
 
-                            else:
+                                metadata = []
 
-                                st.write(
-                                    source
-                                )
+                                if source.get("source"):
+                                    metadata.append(
+                                        f"Source: {source['source']}"
+                                    )
+
+                                if source.get("page_number"):
+                                    metadata.append(
+                                        f"Page: {source['page_number']}"
+                                    )
+
+                                if "similarity_score" in source:
+                                    metadata.append(
+                                        "Similarity: "
+                                        f"{source['similarity_score']:.3f}"
+                                    )
+
+                                if metadata:
+                                    st.caption(" | ".join(metadata))
+                            else:
+                                st.write(source)
 
             else:
-
                 st.write(result)
 
-        except Exception as e:
+            # ----------------------------------------------------
+            # Session history
+            # ----------------------------------------------------
 
-            st.error(
-                "Report analysis failed."
+            answer_text = (
+                result.get("answer", result.get("response", str(result)))
+                if isinstance(result, dict)
+                else str(result)
             )
 
+            st.session_state.history.append({
+                "question": question,
+                "answer": answer_text,
+            })
+
+        except Exception as e:
+            st.error("Report analysis failed.")
             st.exception(e)
 
 
